@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Lexer genérico en Python.
+- Palabras clave: if, else, while, for, return, true, false, null
+- Identificadores: [_A-Za-z][_A-Za-z0-9]*
+- Números: enteros y flotantes (con parte fraccional y/o exponente)
+- Strings: "..." y '...' con escapes (\n, \t, \", \', \\)
+- Operadores: + - * / % == != <= >= < > = && || ! ++ -- += -= *= /= %= 
+- Delimitadores: () {} [] , ; .
+- Comentarios: #..., //..., /* ... */
+
+Uso rápido:
+    python lexer.py
+"""
+
+from __future__ import annotations
+import re
+from dataclasses import dataclass
+from typing import Iterator, Optional, List, Tuple
+
+# ----------------------------
+# Definiciones de tokens
+# ----------------------------
+
+@dataclass(frozen=True)
+class Token:
+    type: str
+    value: str
+    line: int
+    column: int
+
+class LexerError(Exception):
+    def __init__(self, message: str, line: int, column: int, snippet: str = ""):
+        super().__init__(f"[L{line}:C{column}] {message}\n{snippet}")
+        self.line = line
+        self.column = column
+        self.snippet = snippet
+
+class Lexer:
+    KEYWORDS = {
+        "if", "else", "while", "for", "return",
+        "true", "false", "null"
+    }
+
+    # Orden importa: patrones más largos antes de prefijos cortos (ej. '==' antes de '=')
+    TOKEN_SPECS: List[Tuple[str, str]] = [
+        # Espacios y saltos de línea (se consumen, no generan token)
+        ("NEWLINE",        r"\n"),
+        ("SKIP",           r"[ \t\r]+"),
+
+        # Comentarios
+        ("COMMENT_LINE",   r"#.*"),
+        ("COMMENT_CXX",    r"//[^\n]*"),
+        ("COMMENT_C",      r"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/"),  # no anidados
+
+        # Literales
+        ("FLOAT",          r"(?:(?:\d+\.\d*|\.\d+|\d+\.)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)"),
+        ("INT",            r"\d+"),
+        ("STRING",         r"(?P<quote>['\"]).*?(?<!\\)(?:\\\\)*(?P=quote)"),
+
+        # Operadores (dobles antes que simples)
+        ("OP",             r"\+\+|--|\+=|-=|\*=|/=|%=|==|!=|<=|>=|&&|\|\|"),
+        ("OP",             r"[+\-*/%<>=!&|]"),
+
+        # Delimitadores y puntuación
+        ("LPAREN",         r"\("),
+        ("RPAREN",         r"\)"),
+        ("LBRACE",         r"\{"),
+        ("RBRACE",         r"\}"),
+        ("LBRACK",         r"\["),
+        ("RBRACK",         r"\]"),
+        ("COMMA",          r","),
+        ("SEMI",           r";"),
+        ("DOT",            r"\."),
+
+        # Identificadores / palabras clave
+        ("ID",             r"[A-Za-z_][A-Za-z0-9_]*"),
+    ]
+
+    def __init__(self, source: str):
+        self.source = source
+        # Construye un regex maestro con grupos nombrados únicos
+        parts = []
+        self.group_type: List[str] = []
+        for i, (name, pattern) in enumerate(self.TOKEN_SPECS):
+            groupname = f"GROUP{i}_{name}"
+            parts.append(f"(?P<{groupname}>{pattern})")
+            self.group_type.append(name)
+        self.master = re.compile("|".join(parts), re.DOTALL)  # DOTALL para strings multilinea si se cierran
+        self.pos = 0
+        self.line = 1
+        self.col = 1
+        self.len = len(source)
+
+    def __iter__(self) -> Iterator[Token]:
+        return self.tokens()
+
+    def tokens(self) -> Iterator[Token]:
+        source = self.source
+        line = self.line
+        col = self.col
+        pos = self.pos
+        master = self.master
+
+        while pos < self.len:
+            m = master.match(source, pos)
+            if not m:
+                # Caracter no reconocido
+                snippet = source[pos:pos+40].split("\n")[0]
+                raise LexerError(f"Símbolo inesperado: {repr(source[pos])}", line, col, snippet)
+
+            lexeme = m.group(0)
+            start_line, start_col = line, col
+
+            # Actualizar línea/columna según lexema consumido
+            newlines = lexeme.count("\n")
+            if newlines:
+                line += newlines
+                col = len(lexeme.rsplit("\n", 1)[-1]) + 1
+            else:
+                col += len(lexeme)
+
+            # Averiguar qué grupo coincidió
+            group_idx = self._which_group(m)
+            tok_type = self.group_type[group_idx]
+
+            # Filtrar espacios/comentarios
+            if tok_type in ("SKIP", "COMMENT_LINE", "COMMENT_CXX", "COMMENT_C", "NEWLINE"):
+                pos = m.end()
+                continue
+
+            # Strings: quitar comillas y procesar escapes básicos
+            if tok_type == "STRING":
+                value = self._unescape_string(lexeme)
+                yield Token("STRING", value, start_line, start_col)
+            elif tok_type == "ID":
+                if lexeme in self.KEYWORDS:
+                    yield Token("KEYWORD", lexeme, start_line, start_col)
+                else:
+                    yield Token("ID", lexeme, start_line, start_col)
+            else:
+                yield Token(tok_type, lexeme, start_line, start_col)
+
+            pos = m.end()
+
+        # EOF explícito (opcional, útil a veces)
+        yield Token("EOF", "", line, col)
+
+    # ----------------------------
+    # Utilidades internas
+    # ----------------------------
+
+    def _which_group(self, match: re.Match) -> int:
+        # Devuelve el índice del primer grupo que hizo match
+        for i in range(len(self.group_type)):
+            if match.group(f"GROUP{i}_{self.group_type[i]}") is not None:
+                return i
+        # No debería ocurrir
+        return -1
+
+    def _unescape_string(self, lexeme: str) -> str:
+        quote = lexeme[0]
+        inner = lexeme[1:-1]
+        # Reemplazos de escapes comunes
+        # Importante: primero \\ para no doble-interpretar
+        inner = inner.replace(r"\\", "\u0000")  # marcador temporal
+        inner = inner.replace(r"\"","\"").replace(r"\'","\'")
+        inner = inner.replace(r"\n","\n").replace(r"\t","\t").replace(r"\r","\r")
+        inner = inner.replace("\u0000", "\\")
+        return inner
+
+# ----------------------------
+# Demo rápida / pruebas
+# ----------------------------
+
+DEMO_CODE = r'''
+// Ejemplo de programa
+if (x >= 10 && y != 0) {
+    result = x / y + 3.14e-2;
+    msg = "Hola\nmundo \"escapado\"";
+    /* bloque
+       de comentario */
+} else {
+    # comentario tipo shell
+    arr[0] += -42;
+    flag = true;
+}
+'''
+
+def demo():
+    print("== DEMO LEXER ==\n")
+    lex = Lexer(DEMO_CODE)
+    for tok in lex:
+        print(f"{tok.line:>3}:{tok.column:<3}  {tok.type:<10} {tok.value!r}")
+
+if __name__ == "__main__":
+    demo()
